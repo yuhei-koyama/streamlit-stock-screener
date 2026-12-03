@@ -1,0 +1,97 @@
+<!doctype html>
+<html lang="ja">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light">
+  <title>買いシグナル｜株式スクリーナー</title>
+  <link rel="stylesheet" href="./styles.css">
+  <script defer src="./app.js"></script>
+</head>
+<body>
+  <header class="masthead">
+    <div class="shell masthead-content">
+      <div class="wordmark">
+        <span class="brand-mark" aria-hidden="true"><i></i><i></i><i></i></span>
+        <span>株式スクリーナー</span>
+      </div>
+      <div class="decision">
+        <span class="decision-label">判定日</span>
+        <time id="decision-date">—</time>
+      </div>
+    </div>
+  </header>
+
+  <main class="shell">
+    <section class="intro" aria-labelledby="page-title">
+      <h1 id="page-title">買いシグナル</h1>
+      <p class="intro-details"><strong id="strategy-name">Anti 3/10</strong><span aria-hidden="true">·</span><span>東証普通株</span><span aria-hidden="true">·</span><span>保存済み日足</span></p>
+    </section>
+
+    <section class="controls" aria-label="検索条件">
+      <div class="search-control">
+        <label for="search-input">銘柄コード・社名</label>
+        <div class="search-box">
+          <span class="search-icon" aria-hidden="true"></span>
+          <input type="search" id="search-input" placeholder="例 7974、任天堂" autocomplete="off" spellcheck="false" disabled>
+          <button type="button" class="clear-button" id="clear-search" aria-label="検索語を消す" hidden>×</button>
+        </div>
+      </div>
+      <fieldset id="mode-fieldset" disabled>
+        <legend>流動性条件</legend>
+        <div class="mode-switch">
+          <label><input id="mode-off" name="liquidity-mode" type="radio" value="off" checked><span>OFF</span></label>
+          <label><input id="mode-threshold" name="liquidity-mode" type="radio" value="threshold"><span>10億円以上</span></label>
+          <label><input id="mode-top100" name="liquidity-mode" type="radio" value="top100"><span>10億円以上・上位100</span></label>
+        </div>
+      </fieldset>
+    </section>
+
+    <section class="results" aria-labelledby="results-title" aria-busy="true" id="results-region">
+      <div class="results-heading">
+        <div>
+          <h2 id="results-title">検索結果</h2>
+          <p id="result-status" role="status" aria-live="polite" aria-atomic="true">判定結果を読み込み中</p>
+        </div>
+        <dl class="mode-counts" id="mode-counts" hidden>
+          <div><dt>判定済み</dt><dd id="evaluated-count">—</dd></div>
+          <div><dt>判定不可</dt><dd id="unknown-count">—</dd></div>
+          <div><dt>対象外</dt><dd id="excluded-count">—</dd></div>
+        </dl>
+      </div>
+
+      <div class="table-container" id="results-table-container" hidden>
+        <table class="results-table" role="table" aria-label="銘柄別の判定結果">
+          <thead role="rowgroup">
+            <tr role="row">
+              <th scope="col" role="columnheader">銘柄</th>
+              <th scope="col" role="columnheader" class="number-cell">終値</th>
+              <th scope="col" role="columnheader" class="number-cell">20営業日平均売買代金</th>
+              <th scope="col" role="columnheader" class="state-cell">判定</th>
+            </tr>
+          </thead>
+          <tbody id="results-body" role="rowgroup"></tbody>
+        </table>
+      </div>
+
+      <div class="message-state" id="loading-state">保存済みデータを読み込んでいます。</div>
+      <div class="message-state" id="empty-state" hidden>
+        <p class="message-title" id="empty-title"></p>
+        <p class="message-detail" id="empty-detail"></p>
+      </div>
+      <div class="message-state" id="snapshot-error" role="alert" hidden>
+        <p class="message-title">判定結果を読み込めませんでした</p>
+        <p class="message-detail">起動ファイルから開き直すか、再読み込みしてください。</p>
+        <button type="button" class="secondary-button" id="retry-button">再読み込み</button>
+      </div>
+      <div class="more" id="more-state" hidden><button type="button" class="secondary-button" id="show-more">さらに表示</button></div>
+    </section>
+
+    <footer class="footnote" id="snapshot-notes" hidden>
+      <p>平均売買代金は、20営業日の終値×出来高の平均による概算です。</p>
+      <p id="snapshot-meta"></p>
+    </footer>
+    <noscript><p class="message-state">検索にはブラウザーのJavaScriptが必要です。</p></noscript>
+  </main>
+</body>
+</html>

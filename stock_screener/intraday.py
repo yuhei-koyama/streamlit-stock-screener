@@ -28,8 +28,11 @@ class IntradayConfig:
     initial_stop: float = .005
     ratchet_reference_stop: float = .005
     minervini_trailing: float = .01
+    profit_multiple: float = 3
 
     def __post_init__(self):
+        if not math.isfinite(self.profit_multiple) or self.profit_multiple <= 0:
+            raise ValueError('利確倍率は有限の正数が必要です')
         if self.window not in ('full_session', 'morning_0900_0930'):
             raise ValueError('未対応の取引時間帯です')
         start, end = pd.Timestamp(self.start), pd.Timestamp(self.end)
@@ -187,6 +190,11 @@ def run_intraday_backtest(execution, signals, strategy_id, exit_policy, sessions
             raise ValueError('RSIの出口判定にはrsi列が必要です')
         decisions[ticker] = flags
     tickers = sorted(market)
+    candidates = {}
+    for ticker in tickers:
+        flags = decisions[ticker]
+        for timestamp in flags.index[flags.ready & flags.buy_signal]:
+            candidates.setdefault(timestamp, []).append(ticker)
     cash, costs = float(cfg.initial_cash), 0.0
     positions, pending_buys = {}, []
     trades, rejected, updates, quality, snapshots, daily = [], [], [], [], [], []
@@ -287,7 +295,7 @@ def run_intraday_backtest(execution, signals, strategy_id, exit_policy, sessions
                     stop=price*(1-cfg.initial_stop), pending_exit=None,
                     mark=float(row.Open), mark_time=timestamp, path_missing=False, update_effective=None)
                 if exit_policy in ('C', 'D'):
-                    initialize_ratchet(pos, cfg.initial_stop, cfg.ratchet_reference_stop)
+                    initialize_ratchet(pos, cfg.initial_stop, cfg.ratchet_reference_stop, cfg.profit_multiple)
                 positions[ticker] = pos
                 record_order(pos, timestamp, timestamp, 'entry')
             pending_buys = []
@@ -328,10 +336,7 @@ def run_intraday_backtest(execution, signals, strategy_id, exit_policy, sessions
                 pos['next_order'] = next_order
                 pos['update_effective'] = next_open
             cash += reserved
-            for ticker in tickers:
-                flag = decisions[ticker].loc[timestamp]
-                if not (flag.ready and flag.buy_signal):
-                    continue
+            for ticker in candidates.get(timestamp, []):
                 order = dict(ticker=ticker, signal_bar_start=timestamp, signal_time=end)
                 time = end.strftime('%H:%M')
                 eligible = '09:05' <= time <= '09:25' if cfg.window=='morning_0900_0930' else (

@@ -129,8 +129,8 @@ def performance(daily, trades, initial_cash):
 
 
 def _prepare_backtest(execution, signals, strategy_id, exit_policy, calendar, asset_classes, cfg):
-    if exit_policy not in ('A','B','C','D'):
-        raise ValueError('exit_policy must be A, B, C or D')
+    if exit_policy not in ('A','B','C','D','E','F','G'):
+        raise ValueError('exit_policy must be A, B, C, D, E, F or G')
     if not execution or set(execution) != set(signals) or set(execution) != set(asset_classes):
         raise ValueError('execution/signals/asset_classes must cover the same nonempty universe')
     market = {t:_normalized(f) for t,f in execution.items()}
@@ -167,12 +167,12 @@ def _prepare_backtest(execution, signals, strategy_id, exit_policy, calendar, as
 def _exit_at_close(pos, row, signal, session, strategy_id, exit_policy, time_exit_enabled=True):
     if row is not None and pd.notna(row.High):
         pos['peak']=max(pos['peak'],float(row.High))
-        if exit_policy=='B' and strategy_id==MINERVINI:
+        if exit_policy in ('B', 'E') and strategy_id==MINERVINI:
             pos['stop']=max(pos['stop'],pos['peak']*.9)
     holding=session-pos['entry_session']+1
-    max_days=20 if exit_policy in ('A','C','D') else (5 if strategy_id in (RSI2,RSI14) else 40 if strategy_id==MINERVINI else 20)
+    max_days=20 if exit_policy in ('A','C','D','F') else (5 if strategy_id in (RSI2,RSI14) else 40 if strategy_id==MINERVINI else 20)
     reason = 'time' if time_exit_enabled and holding >= max_days else None
-    if exit_policy=='B' and signal is not None and signal.ready:
+    if exit_policy in ('B', 'E') and signal is not None and signal.ready:
         if strategy_id in (RSI2,RSI14):
             if signal.rsi >= 50:
                 reason='rsi_recovery'

@@ -16,6 +16,7 @@ from .linda_versions import TV, LEGACY, ANTI_310, ANTI_STOCH, TV_DEFAULTS
 from .screening_workspace import (REFERENCE, NAMES, DailyStore, SearchSettings, decision_date,
     evaluate_entry, exit_projection, indicator_prices, purchase_estimate, scan_catalog, write_json)
 from .screening_workspace import refresh_calendar
+from .screening_catalog import load_catalog as catalog
 from .screening_workspace import price_digest
 from .screening_workspace import required_history_years
 from .screening_workspace import screening_code_hash
@@ -25,18 +26,8 @@ DEFAULTS = dict(search_scope='東証普通株', search_codes='7203, 6758, 1306',
     search_strategies=[TV], search_mode='OR', search_turnover=10., search_limit=100,
     search_liquidity_enabled=True,
     search_budget_enabled=False, search_budget=100000., search_exit='A', search_stop=10.,
-    search_commission=0., search_slippage=.05)
-
-
-def catalog():
-    path = REFERENCE/'universe.csv'
-    metadata = json.loads((REFERENCE/'universe.json').read_text(encoding='utf-8'))
-    if hashlib.sha256(path.read_bytes()).hexdigest()!=metadata['csv_sha256']:
-        raise ValueError('検索用上場一覧と保存記録のハッシュが一致しません')
-    frame = pd.read_csv(path)
-    if frame.ticker.duplicated().any():
-        raise ValueError('検索用上場一覧にコードの重複があります')
-    return frame
+    search_commission=0., search_slippage=.05, search_breakeven_trigger=4.,
+    search_f_stop=8., search_progressive_step=2., search_initial_profit=24.)
 
 
 def saved_settings():
@@ -166,17 +157,31 @@ def controls():
         st.caption('売買代金は終値×出来高の概算。ATR14は参考表示。コード指定にも現在の絞り込み条件を適用します。')
     with st.expander('出口・想定費用'):
         c1, c2, c3, c4 = st.columns(4)
-        policy = c1.selectbox('出口', list('ABCD'), key='search_exit')
-        stop = c2.selectbox('初期損切り（%）', [3.,5.,8.,10.,12.], index=3, key='search_stop')
+        policy = c1.selectbox('出口', list('ABCDEF'), key='search_exit')
+        if policy == 'F':
+            stop = c2.selectbox('初期損切り（%）', [3.,5.,8.,10.,12.], index=2, key='search_f_stop')
+        else:
+            stop = c2.selectbox('初期損切り（%）', [3.,5.,8.,10.,12.], index=3, key='search_stop')
         commission = c3.number_input('片道手数料（%）', 0., 10., step=.01, key='search_commission')
         slippage = c4.number_input('成行スリッページ（%）', 0., 10., value=.05, step=.01, key='search_slippage')
+        trigger = st.selectbox('出口Eの建値保護発動幅（%）', [4., 8.], key='search_breakeven_trigger', disabled=policy!='E')
+        if policy == 'E':
+            st.info('出口Eは未検証です。出口Bを継承し、終値で発動幅へ到達した翌営業日から費用込み建値をストップの下限にします。')
+        f1, f2 = st.columns(2)
+        step = f1.selectbox('出口Fの更新刻み（%）', [1.,2.,4.], index=1,
+                            key='search_progressive_step', disabled=policy!='F')
+        profit = f2.number_input('出口Fの初期利確幅（%）', min_value=.1, value=24., step=1.,
+                                 key='search_initial_profit', disabled=policy!='F')
+        if policy == 'F':
+            st.info('出口Fは未検証です。終値の上昇段階に応じて損切り・利確を同額引き上げ、翌営業日から適用します。その日の既存注文の成立を先に処理します。')
         st.caption('手数料0%はSBI証券の無料適用を前提とする初期値。スリッページは試算上の仮定。金額は税引前です。')
     params = parameters(strategies)
     return selected_catalog, decision_date(requested, use_today), SearchSettings(
         strategies=strategies, combination=st.session_state.search_mode, minimum_turnover=turnover*1e8,
         liquidity_enabled=liquidity_enabled,
         maximum_candidates=int(limit), budget=budget if enabled else None,
-        commission=commission/100, slippage=slippage/100, exit_policy=policy, initial_stop=stop/100, parameters=params)
+        commission=commission/100, slippage=slippage/100, exit_policy=policy, initial_stop=stop/100, parameters=params,
+        breakeven_trigger=trigger/100, progressive_step=step/100, initial_profit=profit/100)
 
 
 def fetch_prices(assets, asof, store, reference=False, lookback_years=3):
@@ -442,8 +447,10 @@ def detail_page():
     if 'Stock Splits' in path and path['Stock Splits'].fillna(0).ne(0).any():
         st.warning('購入日以後に分割・併合があります。想定購入価格の単位を現在の価格単位に合わせて確認してください。')
     for strategy in settings.strategies:
-        position,pnl,projection = exit_projection(entry,path.Close,path.High if settings.exit_policy=='B' and strategy==MINERVINI else None,settings.exit_policy,settings.initial_stop,quantity,settings.commission,settings.slippage,
-            ohlc=path if historical else None,signals=signals.get(strategy),strategy_id=strategy)
+        position,pnl,projection = exit_projection(entry,path.Close,path.High if settings.exit_policy in ('B','E') and strategy==MINERVINI else None,settings.exit_policy,settings.initial_stop,quantity,settings.commission,settings.slippage,
+            ohlc=path if historical else None,signals=signals.get(strategy),strategy_id=strategy,
+            breakeven_trigger=settings.breakeven_trigger, progressive_step=settings.progressive_step,
+            initial_profit=settings.initial_profit)
         st.markdown('**'+NAMES[strategy]+'　出口'+settings.exit_policy+'**')
         a,b,c = st.columns(3)
         a.metric('決済時のストップ' if position.get('closed') else '翌営業日用ストップ',f"{position['stop']:,.2f}円")
@@ -453,8 +460,12 @@ def detail_page():
             st.caption(f"参考決済日 {position['exit_date']}　理由 {position['exit_reason']}　参考約定価格 {position['exit_price']:,.2f}円")
         if position.get('path_missing'):
             st.warning('途中の価格・出来高に欠損等があり、価格到達の順序を確認できない区間を含む参考計算です。')
-        if settings.exit_policy=='B':
+        if settings.exit_policy in ('B','E'):
             st.caption('手法別出口　'+('観測高値から10%トレーリング' if strategy==MINERVINI else 'RSI50以上で翌営業日寄付の売却条件' if strategy in (RSI2,RSI14) else '売りシグナル成立で翌営業日寄付の売却条件'))
+        if settings.exit_policy == 'E':
+            st.caption(f'出口Eは未検証。終値が購入約定価格比+{settings.breakeven_trigger:.0%}に到達すると、翌営業日から費用込み建値を保護します。')
+        if settings.exit_policy == 'F':
+            st.caption(f'出口Fは未検証。初期損切り{settings.initial_stop:.0%}・初期利確{settings.initial_profit:.2%}・更新刻み{settings.progressive_step:.0%}。購入価格を基準に損切り・利確を同額引き上げ、翌営業日から適用します。')
         if not projection.empty:
             st.dataframe(projection,hide_index=True,width='stretch')
     st.caption(f'片道手数料 {settings.commission:.2%}、成行スリッページ {settings.slippage:.2%}。税引前の仮想計算。ギャップ・急変では想定損失を超える場合があります。C/Dの基準幅は8%、初期利確は24%。')
@@ -491,6 +502,8 @@ def research_page():
     if metadata.get('prepared_count'):
         st.caption(f"検証の固定対象 {metadata['prepared_count']:,}銘柄。検索用の上場一覧は{len(catalog()):,}銘柄で、採用範囲に差があります。")
     st.info('参照成績は固定上場一覧による検証です。現在の流動性・予算・実売買単位、入口の数値変更、複数入口のOR／ANDを追加した設定は未検証です。')
+    if st.session_state.get('search_exit') in ('E', 'F'):
+        st.warning(f"出口{st.session_state['search_exit']}の保存済み検証成績はありません。以下は出口A〜Dの参照成績です。")
     current = st.session_state.get('search_commission',0)/100
     if not np.isclose(current,metadata['commission']):
         st.warning(f'画面の手数料設定{current:.2%}と参照成績{metadata["commission"]:.2%}に差があります。')

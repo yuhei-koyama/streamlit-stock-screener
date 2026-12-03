@@ -65,6 +65,8 @@ def run_independent_backtest(execution, signals, strategy_id, exit_policy,
                              calendar, asset_classes, config=None, ratchet_reference_stop=None):
     """正規化元本1で計算し、同一銘柄の重複シグナルも独立評価する。"""
     cfg = config or Config()
+    if exit_policy in ('E', 'F', 'G'):
+        raise ValueError('出口E・F・Gは有限資金の日足検証で指定してください')
     if ratchet_reference_stop is not None and not 0 < ratchet_reference_stop < 1:
         raise ValueError("ratchet_reference_stop must be between zero and one")
     market, decisions, days = _prepare_backtest(

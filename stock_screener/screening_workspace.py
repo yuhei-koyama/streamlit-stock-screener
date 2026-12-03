@@ -14,10 +14,11 @@ import pandas as pd
 
 from .backtest_signals import MINERVINI, RSI2, RSI14, STRATEGIES, screening_signals
 from .linda_versions import TV, LEGACY, ANTI_STOCH, VERSIONS, TV_DEFAULTS, evaluate_version
-from .ratchet import initialize_ratchet, update_ratchet, price_exit
+from .ratchet import initialize_ratchet, update_ratchet, price_exit, update_breakeven
 from .finite_capital import PriceRow, Decision
 from .backtest import _exit_at_close
 from .search import search_rsi, search_minervini
+from .volatility import wilder_atr
 
 ROOT = Path(__file__).resolve().parents[1]
 REFERENCE = ROOT / 'data' / 'screener'
@@ -86,13 +87,16 @@ class SearchSettings:
     exit_policy: str = 'A'
     initial_stop: float = .10
     parameters: dict = field(default_factory=dict)
+    breakeven_trigger: float = .04
+    progressive_step: float = .02
+    initial_profit: float = .24
 
     def __post_init__(self):
         if not isinstance(self.liquidity_enabled,bool):
             raise ValueError('流動性条件のON／OFFが不正です')
         if not self.strategies or len(set(self.strategies)) != len(self.strategies) or any(s not in STRATEGIES for s in self.strategies):
             raise ValueError('入口を1つ以上選択してください')
-        if self.combination not in ('OR', 'AND') or self.exit_policy not in ('A','B','C','D'):
+        if self.combination not in ('OR', 'AND') or self.exit_policy not in ('A','B','C','D','E','F'):
             raise ValueError('組合せ方法または出口が不正です')
         if (not math.isfinite(self.minimum_turnover) or self.minimum_turnover < 0
                 or not isinstance(self.maximum_candidates,int) or isinstance(self.maximum_candidates,bool)
@@ -104,6 +108,12 @@ class SearchSettings:
             raise ValueError('費用は0%以上100%未満で指定してください')
         if not math.isfinite(self.initial_stop) or not 0 < self.initial_stop < 1:
             raise ValueError('損切り率が不正です')
+        if self.breakeven_trigger not in (.04, .08):
+            raise ValueError('建値保護の発動幅は4%または8%を指定してください')
+        if self.progressive_step not in (.01, .02, .04):
+            raise ValueError('出口Fの更新刻みは1%・2%・4%を指定してください')
+        if not math.isfinite(self.initial_profit) or self.initial_profit <= 0:
+            raise ValueError('初期利確幅は有限の正数が必要です')
 
 
 def combine_states(states, mode):
@@ -231,21 +241,8 @@ def scan_catalog(catalog, prices, asof, settings, progress=None):
             close = float(raw.loc[asof, 'Close'])
             estimate = purchase_estimate(close, lot, settings.budget, settings.commission, settings.slippage)
             record.update(close=close, turnover=float(turnover) if pd.notna(turnover) else None, **estimate)
-            previous = frame.Close.shift(1)
-            tr = pd.concat([frame.High-frame.Low, (frame.High-previous).abs(), (frame.Low-previous).abs()], axis=1).max(axis=1)
-            # Wilder方式の初期値は14本の算術平均とする。
-            atr, previous_atr, count = [], None, 0
-            for value in tr.where(frame.Close.notna()):
-                if pd.isna(value):
-                    atr, previous_atr, count = [], None, 0
-                elif count < 14:
-                    atr.append(value)
-                    count += 1
-                    if count == 14:
-                        previous_atr = float(np.mean(atr))
-                else:
-                    previous_atr = (previous_atr * 13 + value) / 14
-            record['atr_ratio'] = previous_atr / frame.Close.iloc[-1] if previous_atr is not None else None
+            previous_atr = wilder_atr(frame).iloc[-1]
+            record['atr_ratio'] = float(previous_atr / frame.Close.iloc[-1]) if pd.notna(previous_atr) else None
             if settings.liquidity_enabled and pd.isna(turnover):
                 record['reason'] = '平均売買代金の20営業日分が不足'
             elif settings.liquidity_enabled and turnover < settings.minimum_turnover:
@@ -293,9 +290,21 @@ def scan_catalog(catalog, prices, asof, settings, progress=None):
 
 
 def exit_projection(entry_price, close, high, policy, stop, quantity, commission=0, slippage=.0005,
-                    ohlc=None, signals=None, strategy_id=None):
+                    ohlc=None, signals=None, strategy_id=None, breakeven_trigger=.04,
+                    progressive_step=.02, initial_profit=.24):
+    if policy not in ('A', 'B', 'C', 'D', 'E', 'F'):
+        raise ValueError('出口の指定が不正です')
+    if policy == 'E' and breakeven_trigger not in (.04, .08):
+        raise ValueError('建値保護の発動幅は4%または8%を指定してください')
+    if policy == 'F' and progressive_step not in (.01, .02, .04):
+        raise ValueError('出口Fの更新刻みは1%・2%・4%を指定してください')
+    if policy == 'F' and (not math.isfinite(initial_profit) or initial_profit <= 0):
+        raise ValueError('初期利確幅は有限の正数が必要です')
     position = dict(entry_price=entry_price, stop=entry_price*(1-stop), peak=entry_price,entry_session=0)
-    if policy in ('C', 'D'):
+    position.update(entry_cost=entry_price * quantity * (1 + commission), quantity=quantity)
+    if policy == 'F':
+        initialize_ratchet(position, stop, progressive_step, profit_multiple=initial_profit / progressive_step)
+    elif policy in ('C', 'D'):
         initialize_ratchet(position, stop, .08)
     records = []
     pending = None
@@ -327,15 +336,17 @@ def exit_projection(entry_price, close, high, policy, stop, quantity, commission
                 position.update(closed=True,exit_date=str(timestamp.date()),exit_reason=reason,exit_price=actual_price)
                 records.append(dict(date=timestamp,stop=position['stop'],target=position.get('target'),state='参考決済　'+reason))
                 break
-            if policy=='B' and strategy_id:
+            if policy in ('B', 'E') and strategy_id:
                 signal = signals.loc[timestamp] if signals is not None and timestamp in signals.index else None
                 decision = Decision(bool(signal.ready),bool(signal.sell_signal),signal.get('rsi',np.nan)) if signal is not None else None
                 pending = _exit_at_close(position,execution,decision,session,strategy_id,policy,time_exit_enabled=False)
-        if policy in ('C', 'D'):
+        if policy in ('C', 'D', 'F'):
             update_ratchet(position, float(value), policy)
-        elif policy == 'B' and high is not None and ohlc is None:
+        elif policy in ('B', 'E') and high is not None and ohlc is None:
             position['peak'] = max(position['peak'], float(high.loc[timestamp]))
             position['stop'] = max(position['stop'], position['peak']*.9)
+        if policy == 'E':
+            update_breakeven(position, float(value), breakeven_trigger, commission, slippage)
         records.append(dict(date=timestamp, stop=position['stop'], target=position.get('target'), state='翌営業日用の参考水準'))
     cost = entry_price * quantity * (1+commission)
     proceeds = position['stop'] * (1-slippage) * quantity * (1-commission)

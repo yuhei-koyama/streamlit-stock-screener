@@ -1,11 +1,14 @@
 """保存済み公式祝日と東証の年末年始休業に基づく日足の営業日区分。"""
 from hashlib import sha256
 import json
+from pathlib import Path
+from functools import lru_cache
 
 import pandas as pd
 
 LEGACY_POLICY = 'jpx_cash_sessions_2014_2025_v1'
 POLICY = 'jpx_cash_sessions_2014_2025_v2'
+POLICY_2026 = 'jpx_cash_sessions_2014_2026_v3'
 START = '2014-01-01'
 END = '2025-12-31'
 SOURCE_URL = 'https://www8.cao.go.jp/chosei/shukujitsu/syukujitsu.csv'
@@ -61,6 +64,16 @@ _HOLIDAYS = pd.DatetimeIndex(HOLIDAY_DATES)
 
 def calendar_metadata(policy=None):
     policy = POLICY if policy is None else policy
+    if policy == POLICY_2026:
+        path = Path(__file__).resolve().parents[1] / 'data/screener/calendar.json'
+        content = path.read_bytes()
+        saved = json.loads(content)
+        holidays = sorted(set(saved['holidays']))
+        return dict(policy=policy, start=START, end='2026-12-31',
+            holiday_dates=holidays, holiday_dates_sha256=sha256('\n'.join(holidays).encode()).hexdigest(),
+            source_sha256=sha256(content).hexdigest(), sources=saved['sources'],
+            closures=['Saturday','Sunday','public_holiday','January_1_3','December_31'],
+            exceptional_closures=[dict(item) for item in EXCEPTIONAL_CLOSURES])
     if policy not in (LEGACY_POLICY, POLICY):
         raise ValueError('未対応の取引日カレンダー版です')
     metadata = dict(policy=policy, start=START, end=END,
@@ -75,18 +88,27 @@ def calendar_metadata(policy=None):
     return metadata
 
 
-def trading_day_mask(index, policy=None):
+@lru_cache(maxsize=4)
+def _calendar_state(policy):
     metadata = calendar_metadata(policy)
+    holidays = pd.DatetimeIndex(metadata.get('holiday_dates', HOLIDAY_DATES))
+    exceptions = pd.to_datetime([item['date'] for item in metadata.get('exceptional_closures', [])])
+    return metadata, holidays, exceptions
+
+
+def trading_day_mask(index, policy=None):
+    metadata, holidays, exceptions = _calendar_state(policy)
     dates = pd.DatetimeIndex(index)
     if dates.tz is not None:
         dates = dates.tz_convert('Asia/Tokyo').tz_localize(None)
     dates = dates.normalize()
-    if dates.hasnans or ((dates < START) | (dates > END)).any():
-        raise ValueError('取引日カレンダーの対応範囲は2014〜2025年です')
+    if dates.hasnans or ((dates < metadata['start']) | (dates > metadata['end'])).any():
+        if policy != POLICY_2026:
+            raise ValueError('取引日カレンダーの対応範囲は2014〜2025年です')
+        raise ValueError(f'取引日カレンダーの対応範囲は{metadata["start"]}〜{metadata["end"]}です')
     new_year = (dates.month == 1) & (dates.day <= 3)
     year_end = (dates.month == 12) & (dates.day == 31)
-    exceptions = pd.to_datetime([item['date'] for item in metadata.get('exceptional_closures', [])])
-    return (dates.dayofweek < 5) & ~dates.isin(_HOLIDAYS) & ~new_year & ~year_end & ~dates.isin(exceptions)
+    return (dates.dayofweek < 5) & ~dates.isin(holidays) & ~new_year & ~year_end & ~dates.isin(exceptions)
 
 
 def split_trading_rows(frame, policy=None):
@@ -99,7 +121,8 @@ def split_trading_rows(frame, policy=None):
     dates = dates.normalize()
     reasons = pd.Series('exchange_year_end_or_new_year', index=excluded.index)
     reasons.loc[dates.dayofweek >= 5] = 'weekend'
-    reasons.loc[dates.isin(_HOLIDAYS)] = 'public_holiday'
+    holidays = pd.DatetimeIndex(calendar_metadata(policy).get('holiday_dates', HOLIDAY_DATES))
+    reasons.loc[dates.isin(holidays)] = 'public_holiday'
     for exception in calendar_metadata(policy).get('exceptional_closures', []):
         reasons.loc[dates == pd.Timestamp(exception['date'])] = exception['reason']
     excluded['exclusion_reason'] = reasons
